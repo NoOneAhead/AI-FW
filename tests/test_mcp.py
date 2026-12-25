@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -37,13 +38,20 @@ async def _run_mcp_session(tmp_path: Path) -> None:
                 "run_board_pipeline",
             }.issubset(tools)
 
-            # 2. Honest toolchain probe
+            # 2. Honest dynamic toolchain probe
             tc_resp = await session.call_tool("probe_toolchains", {})
             assert not tc_resp.is_error
             tc = tc_resp.structured_content["toolchains"]
             assert tc["gcc"]["status"] == "installed"
-            assert tc["arm-none-eabi-gcc"]["status"] == "not_installed"
-            assert tc["aarch64-none-elf-gcc"]["status"] == "not_installed"
+            for tool_name in (
+                "arm-none-eabi-gcc",
+                "aarch64-none-elf-gcc",
+                "dtc",
+                "qemu-system-arm",
+                "qemu-system-aarch64",
+            ):
+                expected_status = "installed" if shutil.which(tool_name) else "not_installed"
+                assert tc[tool_name]["status"] == expected_status
 
             # 3. Full end-to-end RPi5 pipeline over stdio MCP
             out_dir = tmp_path / "mcp_rpi5"
@@ -62,6 +70,12 @@ async def _run_mcp_session(tmp_path: Path) -> None:
             assert pipe["static_audit_violations"] == 0
             assert pipe["vhil_summary"]["passed_scenarios"] == 8
             assert pipe["vhil_summary"]["total_scenarios"] == 8
+            if shutil.which("aarch64-none-elf-gcc"):
+                assert pipe["target_cross_build"]["status"] == "ok"
+                assert pipe["target_cross_build"]["compiled"] is True
+            else:
+                assert pipe["target_cross_build"]["status"] == "not_installed"
+                assert pipe["target_cross_build"]["compiled"] is False
 
             # 4. Negative tamper interception via stdio MCP
             hdr_path = out_dir / "firmware" / "include" / "board_contract.h"

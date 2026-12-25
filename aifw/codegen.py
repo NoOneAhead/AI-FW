@@ -374,7 +374,7 @@ def render_dts(contract: dict[str, Any]) -> str:
         "/ {",
         f'    model = "{contract["board_name"]} ({mcu["mpn"]})";',
         f'    compatible = "aifw,{board_slug}", "{dt_compat}";',
-        "    #address-cells = <2>;",
+        "    #address-cells = <1>;",
         "    #size-cells = <1>;",
         "",
         f'    aifw,contract-schema = "{contract["schema"]}";',
@@ -426,7 +426,6 @@ def render_dts(contract: dict[str, Any]) -> str:
 
     # Regulators
     lines.append("    regulators {")
-    lines.append('        compatible = "simple-bus";')
     for r in contract.get("power_rails", []):
         if r["kind"] != "supply":
             continue
@@ -588,6 +587,7 @@ def render_dts(contract: dict[str, Any]) -> str:
             "        gpio: gpio@7d508500 {",
             f'            compatible = "{dt_compat}-gpio", "brcm,brcmstb-gpio";',
             "            reg = <0x7d508500 0x40>;",
+            "            #address-cells = <0>;",
             "            gpio-controller;",
             "            #gpio-cells = <2>;",
             "            interrupt-controller;",

@@ -788,37 +788,31 @@ def _parse_objdump_undefined_symbols(stdout: str) -> list[str]:
     return sorted(undef)
 
 
-def compile_and_measure(
-    contract: dict[str, Any],
-    firmware_dir: str | Path,
-    obj_dir: str | Path,
-    toolchains: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    """Compile freestanding firmware .o files, inspect with size/objdump, and build VHIL binary."""
-    fw_root = Path(firmware_dir).resolve()
-    out_obj = Path(obj_dir).resolve()
+def _find_sibling_tool(cc_path: str, tool_name: str) -> str | None:
+    """Resolve a target binutils executable via PATH first, then alongside the compiler."""
+    exe = shutil.which(tool_name)
+    if exe:
+        return exe
+    cc_parent = Path(cc_path).parent
+    for suffix in ("", ".exe"):
+        candidate = cc_parent / f"{tool_name}{suffix}"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _compile_freestanding_objects(
+    cc_bin: str,
+    size_bin: str | None,
+    objdump_bin: str | None,
+    fw_root: Path,
+    inc_dir: Path,
+    out_obj: Path,
+    core_sources: list[str],
+    cflags: list[str],
+) -> tuple[bool, list[dict[str, Any]], list[Path], dict[str, int], list[dict[str, Any]]]:
+    """Compile core freestanding C11 sources and gather real size/objdump metrics."""
     out_obj.mkdir(parents=True, exist_ok=True)
-
-    gcc = toolchains["gcc"]["path"]
-    size_bin = toolchains["size"]["path"]
-    objdump_bin = toolchains["objdump"]["path"]
-
-    if not gcc:
-        return {
-            "ok": False,
-            "error": "Host gcc compiler not installed",
-            "freestanding_objects": [],
-        }
-
-    core_sources = [
-        "src/power_seq.c",
-        "src/thermal_fan.c",
-        "src/peripherals.c",
-        "src/main.c",
-    ]
-    inc_dir = fw_root / "include"
-    vhil_dir = fw_root / "vhil"
-
     obj_reports: list[dict[str, Any]] = []
     obj_paths: list[Path] = []
     totals = {
@@ -836,13 +830,8 @@ def compile_and_measure(
         src_path = fw_root / rel_src
         obj_path = out_obj / f"{src_path.stem}.o"
         cmd = [
-            gcc,
-            "-std=c11",
-            "-ffreestanding",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-O2",
+            cc_bin,
+            *cflags,
             f"-I{inc_dir}",
             "-c",
             str(src_path),
@@ -884,6 +873,52 @@ def compile_and_measure(
                 compile_ok = False
         obj_reports.append(entry)
 
+    return compile_ok, obj_reports, obj_paths, totals, libc_leaks
+
+
+def compile_and_measure(
+    contract: dict[str, Any],
+    firmware_dir: str | Path,
+    obj_dir: str | Path,
+    toolchains: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compile freestanding firmware .o files (host + target cross-cc), compile .dtb, and build VHIL binary."""
+    fw_root = Path(firmware_dir).resolve()
+    out_obj = Path(obj_dir).resolve()
+    out_obj.mkdir(parents=True, exist_ok=True)
+
+    gcc = toolchains["gcc"]["path"]
+    size_bin = toolchains["size"]["path"]
+    objdump_bin = toolchains["objdump"]["path"]
+
+    if not gcc:
+        return {
+            "ok": False,
+            "error": "Host gcc compiler not installed",
+            "freestanding_objects": [],
+        }
+
+    core_sources = [
+        "src/power_seq.c",
+        "src/thermal_fan.c",
+        "src/peripherals.c",
+        "src/main.c",
+    ]
+    freestanding_flags = ["-std=c11", "-ffreestanding", "-Wall", "-Wextra", "-Werror", "-O2"]
+    inc_dir = fw_root / "include"
+    vhil_dir = fw_root / "vhil"
+
+    compile_ok, obj_reports, obj_paths, totals, libc_leaks = _compile_freestanding_objects(
+        cc_bin=gcc,
+        size_bin=size_bin,
+        objdump_bin=objdump_bin,
+        fw_root=fw_root,
+        inc_dir=inc_dir,
+        out_obj=out_obj,
+        core_sources=core_sources,
+        cflags=freestanding_flags,
+    )
+
     # Link the exact freestanding .o files with VHIL HAL + runner into native testbench
     exe_ext = ".exe" if os.name == "nt" else ""
     vhil_exe = out_obj / f"vhil_testbench{exe_ext}"
@@ -914,37 +949,44 @@ def compile_and_measure(
         if lres["returncode"] != 0:
             compile_ok = False
 
-    # Honest cross-compiler, dtc, and QEMU status reporting (never fabricate missing target builds)
+    # Real target cross-compilation across all 4 core sources when installed
     rec_cross = contract["mcu"]["arch_hint"].get("recommended_cross_cc")
-    if rec_cross and toolchains.get(rec_cross, {}).get("status") == "installed":
+    target_arch = contract["mcu"]["arch_hint"]["arch"]
+    cross_installed = bool(rec_cross and toolchains.get(rec_cross, {}).get("status") == "installed")
+    if cross_installed and rec_cross:
+        cross_cc = toolchains[rec_cross]["path"]
+        cross_prefix = re.sub(r"-gcc$", "", rec_cross)
+        cross_size = _find_sibling_tool(cross_cc, f"{cross_prefix}-size")
+        cross_objdump = _find_sibling_tool(cross_cc, f"{cross_prefix}-objdump")
+        cross_dir = out_obj / cross_prefix
+        cross_ok, cross_objs, _cross_paths, cross_totals, cross_leaks = _compile_freestanding_objects(
+            cc_bin=cross_cc,
+            size_bin=cross_size,
+            objdump_bin=cross_objdump,
+            fw_root=fw_root,
+            inc_dir=inc_dir,
+            out_obj=cross_dir,
+            core_sources=core_sources,
+            cflags=freestanding_flags,
+        )
+        cross_passed = cross_ok and len(cross_leaks) == 0
         cross_status: dict[str, Any] = {
             "compiler": rec_cross,
-            "status": "installed",
-            "target_arch": contract["mcu"]["arch_hint"]["arch"],
+            "compiler_path": cross_cc,
+            "size_tool": cross_size,
+            "objdump_tool": cross_objdump,
+            "target_arch": target_arch,
+            "compiler_flags": list(freestanding_flags),
+            "status": "ok" if cross_passed else "error",
+            "compiled": cross_passed,
+            "objects": cross_objs,
+            "totals": cross_totals,
+            "libc_leaks": cross_leaks,
         }
-        # Actually run cross freestanding compile if installed
-        cross_obj = out_obj / f"main_{rec_cross}.o"
-        cres = _run_cmd(
-            [
-                toolchains[rec_cross]["path"],
-                "-std=c11",
-                "-ffreestanding",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-O2",
-                f"-I{inc_dir}",
-                "-c",
-                str(fw_root / "src" / "main.c"),
-                "-o",
-                str(cross_obj),
-            ]
-        )
-        cross_status["compiled"] = cres["returncode"] == 0
     else:
         cross_status = {
             "compiler": rec_cross or "none_applicable",
-            "target_arch": contract["mcu"]["arch_hint"]["arch"],
+            "target_arch": target_arch,
             "status": "not_installed",
             "compiled": False,
             "note": (
@@ -954,31 +996,63 @@ def compile_and_measure(
             ),
         }
 
+    # Real dtc binary Device Tree compilation when installed
     dtc_info = toolchains.get("dtc", {})
-    if dtc_info.get("status") == "installed":
+    dtc_installed = dtc_info.get("status") == "installed"
+    if dtc_installed:
         dts_list = sorted((fw_root / "dts").glob("*.dts"))
         dtb_out = out_obj / "board.dtb"
         if dts_list:
             dres = _run_cmd(
                 [dtc_info["path"], "-I", "dts", "-O", "dtb", "-o", str(dtb_out), str(dts_list[0])]
             )
+            stderr_text = dres["stderr"].strip()
+            warnings = [
+                ln.strip()
+                for ln in stderr_text.splitlines()
+                if "Warning (" in ln or re.search(r"\bWarning\b", ln)
+            ]
+            dtb_ok = dres["returncode"] == 0 and dtb_out.is_file()
+            dtb_bytes = dtb_out.stat().st_size if dtb_ok else 0
             dtc_status: dict[str, Any] = {
-                "status": "installed",
-                "compiled": dres["returncode"] == 0,
-                "stderr": dres["stderr"].strip(),
+                "tool": "dtc",
+                "tool_status": "installed",
+                "status": "ok" if dtb_ok else "error",
+                "source": dts_list[0].relative_to(fw_root).as_posix(),
+                "dtb_path": str(dtb_out),
+                "compiled": dtb_ok,
+                "dtb_bytes": dtb_bytes,
+                "elapsed_ms": dres["elapsed_ms"],
+                "warning_count": len(warnings),
+                "warnings": warnings,
+                "stderr": stderr_text,
             }
         else:
-            dtc_status = {"status": "installed", "compiled": False, "stderr": "No .dts file"}
+            dtc_status = {
+                "tool": "dtc",
+                "tool_status": "installed",
+                "status": "error",
+                "compiled": False,
+                "dtb_bytes": 0,
+                "warning_count": 0,
+                "warnings": [],
+                "stderr": "No .dts file",
+            }
     else:
         dtc_status = {
+            "tool": "dtc",
+            "tool_status": "not_installed",
             "status": "not_installed",
             "compiled": False,
+            "dtb_bytes": 0,
+            "warning_count": 0,
+            "warnings": [],
             "note": "dtc is not_installed; DTS syntax, delimiters, hash lock, and pin bindings were statically audited.",
         }
 
     qemu_tool = (
         "qemu-system-aarch64"
-        if contract["mcu"]["arch_hint"]["arch"] == "aarch64"
+        if target_arch == "aarch64"
         else "qemu-system-arm"
     )
     qemu_status = {
@@ -992,14 +1066,23 @@ def compile_and_measure(
         ),
     }
 
+    build_ok = (
+        compile_ok
+        and vhil_build.get("compiled", False)
+        and len(libc_leaks) == 0
+        and (cross_status["compiled"] if cross_installed else True)
+        and (dtc_status["compiled"] if dtc_installed else True)
+    )
+
     return {
-        "ok": compile_ok and vhil_build.get("compiled", False) and len(libc_leaks) == 0,
-        "compiler_flags": ["-std=c11", "-ffreestanding", "-Wall", "-Wextra", "-Werror", "-O2"],
+        "ok": build_ok,
+        "compiler_flags": freestanding_flags,
         "freestanding_objects": obj_reports,
         "freestanding_totals": totals,
         "freestanding_libc_leaks": libc_leaks,
         "vhil_build": vhil_build,
         "target_cross_build": cross_status,
+        "dtb_build": dtc_status,
         "dts_binary_compile": dtc_status,
         "qemu_emulation": qemu_status,
     }

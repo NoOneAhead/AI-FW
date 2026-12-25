@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 from aifw.codegen import generate_firmware
@@ -53,12 +54,43 @@ def test_rpi5_end_to_end_validation_and_vhil(tmp_path: Path) -> None:
     assert "hal_mdio_read" in periph_obj["undefined_symbols"]
     assert "printf" not in periph_obj["undefined_symbols"]
 
-    # Honest reporting of missing cross-compilers / QEMU / dtc
-    assert rep["toolchains"]["arm-none-eabi-gcc"]["status"] == "not_installed"
-    assert rep["toolchains"]["aarch64-none-elf-gcc"]["status"] == "not_installed"
-    assert rep["toolchains"]["qemu-system-arm"]["status"] == "not_installed"
-    assert build["target_cross_build"]["status"] == "not_installed"
-    assert build["target_cross_build"]["compiled"] is False
+    # Dynamic honest reporting of cross-compilers / QEMU / dtc
+    for tool_name in (
+        "arm-none-eabi-gcc",
+        "aarch64-none-elf-gcc",
+        "qemu-system-arm",
+        "qemu-system-aarch64",
+        "dtc",
+    ):
+        expected_status = "installed" if shutil.which(tool_name) else "not_installed"
+        assert rep["toolchains"][tool_name]["status"] == expected_status
+
+    cross = build["target_cross_build"]
+    assert cross["compiler"] == "aarch64-none-elf-gcc"
+    assert cross["target_arch"] == "aarch64"
+    if shutil.which("aarch64-none-elf-gcc"):
+        assert cross["status"] == "ok"
+        assert cross["compiled"] is True
+        assert len(cross["objects"]) == 4
+        assert all(obj["compiled"] and obj["stderr"] == "" for obj in cross["objects"])
+        assert cross["totals"]["text_bytes"] > 0
+        assert cross["totals"]["flash_bytes"] > 0
+        assert cross["libc_leaks"] == []
+    else:
+        assert cross["status"] == "not_installed"
+        assert cross["compiled"] is False
+
+    dtb = build["dtb_build"]
+    if shutil.which("dtc"):
+        assert dtb["tool_status"] == "installed"
+        assert dtb["status"] == "ok"
+        assert dtb["compiled"] is True
+        assert dtb["dtb_bytes"] > 0
+        assert dtb["warning_count"] == 0
+        assert dtb["stderr"] == ""
+    else:
+        assert dtb["status"] == "not_installed"
+        assert dtb["compiled"] is False
 
     # All 8 VHIL scenarios passed (including SKU B passive CNC armor dual-profile test)
     vhil = rep["vhil"]
@@ -92,8 +124,33 @@ def test_stm32_secondary_board_compiles_and_passes_vhil(tmp_path: Path) -> None:
     assert rep["static_audit"]["ok"] is True
     assert rep["build"]["ok"] is True
     assert rep["vhil"]["ok"] is True
-    assert rep["build"]["target_cross_build"]["compiler"] == "arm-none-eabi-gcc"
-    assert rep["build"]["target_cross_build"]["status"] == "not_installed"
+    cross = rep["build"]["target_cross_build"]
+    assert cross["compiler"] == "arm-none-eabi-gcc"
+    if shutil.which("arm-none-eabi-gcc"):
+        assert rep["toolchains"]["arm-none-eabi-gcc"]["status"] == "installed"
+        assert cross["status"] == "ok"
+        assert cross["compiled"] is True
+        assert len(cross["objects"]) == 4
+        assert all(obj["compiled"] and obj["stderr"] == "" for obj in cross["objects"])
+        assert cross["totals"]["text_bytes"] > 0
+        assert cross["totals"]["flash_bytes"] > 0
+        assert cross["libc_leaks"] == []
+    else:
+        assert rep["toolchains"]["arm-none-eabi-gcc"]["status"] == "not_installed"
+        assert cross["status"] == "not_installed"
+        assert cross["compiled"] is False
+
+    dtb = rep["build"]["dtb_build"]
+    if shutil.which("dtc"):
+        assert dtb["tool_status"] == "installed"
+        assert dtb["status"] == "ok"
+        assert dtb["compiled"] is True
+        assert dtb["dtb_bytes"] > 0
+        assert dtb["warning_count"] == 0
+        assert dtb["stderr"] == ""
+    else:
+        assert dtb["status"] == "not_installed"
+        assert dtb["compiled"] is False
 
 
 # ==================== NEGATIVE / TAMPER INTERCEPTION TESTS ====================
