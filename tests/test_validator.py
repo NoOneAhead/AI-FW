@@ -10,9 +10,7 @@ from pathlib import Path
 from aifw.codegen import generate_firmware
 from aifw.contract import extract_contract
 from aifw.validator import audit_firmware, validate_firmware
-
-RPI5_DIR = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L")
-STM32_DIR = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L")
+from tests._paths import RPI5_DIR, STM32_DIR
 
 
 def _setup_rpi5(tmp_path: Path) -> tuple[Path, Path]:

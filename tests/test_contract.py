@@ -13,10 +13,7 @@ from aifw.contract import (
     extract_contract,
     verify_contract_hash,
 )
-
-RPI5_DIR = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L")
-STM32_DIR = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L")
-LINUX_SBC_DIR = Path(r"E:\Project\AI-EDA\build\linux-sbc-8L")
+from tests._paths import LINUX_SBC_DIR, RPI5_DIR, STM32_DIR
 
 
 def test_extract_rpi5_contract_truth(tmp_path: Path) -> None:

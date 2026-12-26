@@ -4,15 +4,45 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-fw"
-version = "0.1.0"
-description = "AI-native contract-locked embedded firmware generation and virtual hardware-in-the-loop (VHIL) verification"
+version = "1.0.0"
+description = "Contract-locked embedded firmware generation, bare-metal cross-compilation, and QEMU/VHIL verification"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
+keywords = [
+    "embedded",
+    "firmware",
+    "cortex-m",
+    "stm32",
+    "aarch64",
+    "device-tree",
+    "zephyr",
+    "qemu",
+    "hardware-in-the-loop",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Embedded Systems",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = [
     "mcp>=2.0,<3",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+
+[project.urls]
+Homepage = "https://github.com/NoOneAhead/AI-FW"
+Repository = "https://github.com/NoOneAhead/AI-FW"
+Issues = "https://github.com/NoOneAhead/AI-FW/issues"
 
 [project.scripts]
 aifw = "aifw.__main__:main"

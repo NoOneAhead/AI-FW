@@ -1,7 +1,7 @@
 """Model Context Protocol (MCP) stdio server for AI-FW.
 
-Peer-composable with AI-EDA, OpenHardwareAtlas, and future AI-MCAD.
-Follows the mcp 2.x `MCPServer` pattern used in OpenHardwareAtlas.
+Peer-composable with AI-EDA (https://github.com/NoOneAhead/AI-EDA) and
+AI-MCAD (https://github.com/NoOneAhead/AI-MCAD) via the mcp 2.x MCPServer API.
 """
 
 from __future__ import annotations
@@ -20,7 +20,8 @@ from . import codegen, contract as contract_mod, validator
 app = MCPServer(
     "AI-FW",
     instructions=(
-        "AI-FW 是合约锁死的嵌入式固件生成与虚拟硬件在环（VHIL）验证服务，与 AI-EDA 和 OpenHardwareAtlas 平级协同。"
+        "AI-FW 是合约锁死的嵌入式固件生成、真实交叉编译与虚拟硬件在环（VHIL/QEMU SIL）验证服务，"
+        "与 AI-EDA 及 AI-MCAD 平级协同。"
         "所有引脚、时钟、电源轨与外设地址均源自 AI-EDA design.json + schematic.json 经 SHA256 锁定的硬件真值合约。"
         "禁止业务代码手写裸引脚号；缺失交叉编译器或 QEMU 时须诚实报告 not_installed，不得伪造目标架构二进制。"
     ),

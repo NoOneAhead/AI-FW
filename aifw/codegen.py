@@ -2834,9 +2834,10 @@ const char *hal_board_contract_sha256(void) {
 
 VHIL_RUNNER_C = """/*
  * Automated Register/Bus-Level VHIL Closed-Loop Acceptance Testbench.
- * Executes 7 end-to-end scenarios (normal bring-up, peripheral ID readback,
+ * Executes 8 end-to-end scenarios (normal bring-up, peripheral ID readback,
  * thermal fan step response, fan stall fault injection, brownout fault injection,
- * long-press power-button shutdown, and startup PG timeout) and prints structured JSON.
+ * long-press power-button shutdown, startup PG timeout, and passive CNC armor SKU)
+ * and prints structured JSON.
  */
 
 #include <stdbool.h>

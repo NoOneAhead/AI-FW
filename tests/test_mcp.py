@@ -11,9 +11,10 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-RPI5_DESIGN = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L\design.json")
-RPI5_SCHEMATIC = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L\schematic.json")
+from tests._paths import REPO_ROOT, RPI5_DIR
+
+RPI5_DESIGN = RPI5_DIR / "design.json"
+RPI5_SCHEMATIC = RPI5_DIR / "schematic.json"
 
 
 async def _run_mcp_session(tmp_path: Path) -> None:

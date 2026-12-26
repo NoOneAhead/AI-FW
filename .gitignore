@@ -11,5 +11,8 @@ dist/
 *.o
 *.elf
 *.bin
+*.hex
+*.map
 *.dtb
+*.dtbo
 *.tmp

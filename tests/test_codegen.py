@@ -10,9 +10,7 @@ import pytest
 
 from aifw.codegen import generate_firmware
 from aifw.contract import extract_contract
-
-RPI5_DIR = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L")
-STM32_DIR = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L")
+from tests._paths import RPI5_DIR, STM32_DIR
 
 
 def test_generate_rpi5_firmware_and_dts(tmp_path: Path) -> None:
