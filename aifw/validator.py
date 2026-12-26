@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .contract import CONTRACT_SCHEMA, verify_contract_hash
+from .cortex_m import cortex_m_target_spec, is_cortex_m_contract, run_qemu_arm_sil
 
 REPORT_SCHEMA = "FirmwareValidationReport/1"
 
@@ -1044,6 +1045,383 @@ def _compile_freestanding_objects(
     return compile_ok, obj_reports, obj_paths, totals, libc_leaks
 
 
+def _build_cortex_m_baremetal_image(
+    contract: dict[str, Any],
+    fw_root: Path,
+    out_obj: Path,
+    arm_gcc: str,
+    size_bin: str | None,
+    objdump_bin: str | None,
+) -> dict[str, Any]:
+    """Compile and link real flashable Cortex-M bare-metal .elf / .bin / .hex with .aifw_manifest."""
+    spec = cortex_m_target_spec(contract)
+    cpu = spec["cpu"]
+    linker_ld = fw_root / "arch" / "linker.ld"
+    startup_s = fw_root / "arch" / "startup_cortex_m.S"
+    inc_dir = fw_root / "include"
+
+    if not linker_ld.is_file() or not startup_s.is_file():
+        return {
+            "ok": False,
+            "status": "error",
+            "error": "Missing arch/linker.ld or arch/startup_cortex_m.S",
+        }
+
+    objcopy_bin = _find_sibling_tool(arm_gcc, "arm-none-eabi-objcopy")
+    bm_obj_dir = out_obj / "baremetal"
+    bm_obj_dir.mkdir(parents=True, exist_ok=True)
+
+    c_sources = [
+        "src/power_seq.c",
+        "src/thermal_fan.c",
+        "src/peripherals.c",
+        "src/main.c",
+        "src/factory_test.c",
+        "src/mcu_bsp.c",
+    ]
+    c_flags = [
+        f"-mcpu={cpu}",
+        "-mthumb",
+        "-std=c11",
+        "-ffreestanding",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-ffunction-sections",
+        "-fdata-sections",
+    ]
+
+    compiled_objs: list[Path] = []
+    compile_errors: list[dict[str, Any]] = []
+    libc_leaks: list[dict[str, Any]] = []
+
+    # 1. Assemble startup_cortex_m.S
+    startup_o = bm_obj_dir / "startup_cortex_m.o"
+    sres = _run_cmd(
+        [arm_gcc, f"-mcpu={cpu}", "-mthumb", "-c", str(startup_s), "-o", str(startup_o)],
+        cwd=fw_root,
+    )
+    if sres["returncode"] != 0:
+        compile_errors.append({"source": "arch/startup_cortex_m.S", "stderr": sres["stderr"].strip()})
+    else:
+        compiled_objs.append(startup_o)
+
+    # 2. Compile all C sources with target CPU & Thumb-2 flags
+    for rel in c_sources:
+        src_path = fw_root / rel
+        obj_path = bm_obj_dir / f"{src_path.stem}.o"
+        cres = _run_cmd(
+            [arm_gcc, *c_flags, f"-I{inc_dir}", "-c", str(src_path), "-o", str(obj_path)],
+            cwd=fw_root,
+        )
+        if cres["returncode"] != 0:
+            compile_errors.append({"source": rel, "stderr": cres["stderr"].strip()})
+            continue
+        compiled_objs.append(obj_path)
+        if objdump_bin:
+            od_sym = _run_cmd([objdump_bin, "-t", str(obj_path)])
+            undef = _parse_objdump_undefined_symbols(od_sym["stdout"])
+            leaked = sorted(set(undef) & HOSTED_LIBC_FORBIDDEN)
+            if leaked:
+                libc_leaks.append({"source": rel, "forbidden_libc_symbols": leaked})
+
+    if compile_errors or libc_leaks:
+        return {
+            "ok": False,
+            "status": "error",
+            "cpu": cpu,
+            "family": spec["family"],
+            "compile_errors": compile_errors,
+            "libc_leaks": libc_leaks,
+        }
+
+    # 3. Link standalone bare-metal ELF
+    elf_path = out_obj / "firmware.elf"
+    bin_path = out_obj / "firmware.bin"
+    hex_path = out_obj / "firmware.hex"
+    map_path = out_obj / "firmware.map"
+
+    link_cmd = [
+        arm_gcc,
+        f"-mcpu={cpu}",
+        "-mthumb",
+        "-T",
+        str(linker_ld),
+        "-nostdlib",
+        "-Wl,--gc-sections",
+        f"-Wl,-Map={map_path}",
+        *[str(p) for p in compiled_objs],
+        "-o",
+        str(elf_path),
+    ]
+    lres = _run_cmd(link_cmd, cwd=fw_root)
+    if lres["returncode"] != 0 or not elf_path.is_file():
+        return {
+            "ok": False,
+            "status": "error",
+            "cpu": cpu,
+            "family": spec["family"],
+            "link_stderr": lres["stderr"].strip(),
+        }
+
+    # 4. Emit raw binary (.bin) and Intel HEX (.hex) via arm-none-eabi-objcopy
+    bin_ok = False
+    hex_ok = False
+    objcopy_stderr = ""
+    if objcopy_bin:
+        r_bin = _run_cmd([objcopy_bin, "-O", "binary", str(elf_path), str(bin_path)])
+        r_hex = _run_cmd([objcopy_bin, "-O", "ihex", str(elf_path), str(hex_path)])
+        bin_ok = r_bin["returncode"] == 0 and bin_path.is_file() and bin_path.stat().st_size > 0
+        hex_ok = r_hex["returncode"] == 0 and hex_path.is_file() and hex_path.stat().st_size > 0
+        objcopy_stderr = (r_bin["stderr"] + "\n" + r_hex["stderr"]).strip()
+
+    # 5. Measure exact ELF section sizes & Flash/RAM percentages
+    sections: dict[str, int] = {}
+    text_b = rodata_b = data_b = bss_b = isr_b = manifest_b = 0
+    if size_bin:
+        sz_res = _run_cmd([size_bin, "-A", str(elf_path)])
+        sz_parsed = _parse_size_sysv(sz_res["stdout"])
+        sections = sz_parsed["sections"]
+        text_b = sz_parsed["text_bytes"]
+        rodata_b = sz_parsed["rodata_bytes"]
+        data_b = sz_parsed["data_bytes"]
+        bss_b = sz_parsed["bss_bytes"]
+        isr_b = sections.get(".isr_vector", 0)
+        manifest_b = sections.get(".aifw_manifest", 0)
+
+    flash_used = isr_b + manifest_b + text_b + rodata_b + data_b
+    ram_used = data_b + bss_b
+    flash_cap = spec["flash_bytes"]
+    ram_cap = spec["ram_bytes"]
+    flash_pct = round(100.0 * flash_used / flash_cap, 3) if flash_cap else 0.0
+    ram_pct = round(100.0 * ram_used / ram_cap, 3) if ram_cap else 0.0
+
+    # 6. Verify immutable .aifw_manifest SHA256 payload inside firmware.bin
+    bin_bytes = bin_path.read_bytes() if bin_ok else b""
+    csha_bytes = contract["contract_sha256"].encode("ascii")
+    dsha_bytes = contract["source_evidence"]["design_sha256"].encode("ascii")
+    mpn_bytes = contract["mcu"]["mpn"].encode("ascii")
+    magic_le = (0x41494657).to_bytes(4, "little")
+    manifest_sha_verified = (
+        manifest_b > 0
+        and magic_le in bin_bytes
+        and csha_bytes in bin_bytes
+        and dsha_bytes in bin_bytes
+        and mpn_bytes in bin_bytes
+    )
+
+    # 7. Confirm zero unresolved symbols in final ELF
+    elf_undef: list[str] = []
+    if objdump_bin:
+        od_elf = _run_cmd([objdump_bin, "-t", str(elf_path)])
+        elf_undef = _parse_objdump_undefined_symbols(od_elf["stdout"])
+
+    ok = (
+        elf_path.is_file()
+        and bin_ok
+        and hex_ok
+        and manifest_sha_verified
+        and len(libc_leaks) == 0
+        and len(elf_undef) == 0
+        and flash_used <= flash_cap
+        and ram_used <= ram_cap
+    )
+
+    return {
+        "ok": ok,
+        "status": "ok" if ok else "error",
+        "family": spec["family"],
+        "cpu": cpu,
+        "compiler": arm_gcc,
+        "objcopy": objcopy_bin,
+        "elf_path": str(elf_path),
+        "bin_path": str(bin_path),
+        "hex_path": str(hex_path),
+        "elf_bytes": elf_path.stat().st_size if elf_path.is_file() else 0,
+        "bin_bytes": len(bin_bytes),
+        "hex_bytes": hex_path.stat().st_size if hex_ok else 0,
+        "sections": sections,
+        "footprint": {
+            "isr_vector_bytes": isr_b,
+            "manifest_bytes": manifest_b,
+            "text_bytes": text_b,
+            "rodata_bytes": rodata_b,
+            "data_bytes": data_b,
+            "bss_bytes": bss_b,
+            "flash_bytes": flash_used,
+            "ram_bytes": ram_used,
+            "flash_capacity_bytes": flash_cap,
+            "ram_capacity_bytes": ram_cap,
+            "flash_pct": flash_pct,
+            "ram_pct": ram_pct,
+        },
+        "manifest_sha_verified": manifest_sha_verified,
+        "libc_leaks": libc_leaks,
+        "elf_undefined_symbols": elf_undef,
+        "link_elapsed_ms": lres["elapsed_ms"],
+        "link_stderr": lres["stderr"].strip(),
+        "objcopy_stderr": objcopy_stderr,
+    }
+
+
+def _validate_zephyr_overlay(
+    contract: dict[str, Any],
+    fw_root: Path,
+    out_obj: Path,
+    dtc_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate firmware/zephyr/board.overlay syntax, SHA256 lock, and dtc plugin compilation."""
+    ovl_path = fw_root / "zephyr" / "board.overlay"
+    if not ovl_path.is_file():
+        return {"ok": False, "exists": False, "error": "Missing zephyr/board.overlay"}
+
+    text = ovl_path.read_text(encoding="utf-8")
+    cleaned = _strip_c_comments_and_strings(text)
+    balanced = cleaned.count("{") == cleaned.count("}") and cleaned.count("<") == cleaned.count(">")
+    has_sha = contract["contract_sha256"] in text
+    has_aliases = "aliases" in text
+
+    dtc_compiled = False
+    warning_count = 0
+    dtbo_bytes = 0
+    dtc_stderr = ""
+    if dtc_info.get("status") == "installed" and dtc_info.get("path"):
+        spec = cortex_m_target_spec(contract)
+        soc_stub = f"""/dts-v1/;
+
+/ {{
+    #address-cells = <1>;
+    #size-cells = <1>;
+
+    leds: leds {{
+        compatible = "gpio-leds";
+    }};
+
+    soc {{
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges;
+
+        gpioa: gpio@{spec["gpio_base"]:x} {{
+            compatible = "st,stm32-gpio";
+            reg = <0x{spec["gpio_base"]:x} 0x400>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        }};
+        gpiob: gpio@{spec["gpio_base"] + 0x400:x} {{
+            compatible = "st,stm32-gpio";
+            reg = <0x{spec["gpio_base"] + 0x400:x} 0x400>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        }};
+        gpioc: gpio@{spec["gpio_base"] + 0x800:x} {{
+            compatible = "st,stm32-gpio";
+            reg = <0x{spec["gpio_base"] + 0x800:x} 0x400>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        }};
+        gpiod: gpio@{spec["gpio_base"] + 0xC00:x} {{
+            compatible = "st,stm32-gpio";
+            reg = <0x{spec["gpio_base"] + 0xC00:x} 0x400>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        }};
+        gpiof: gpio@{spec["gpio_base"] + 0x1400:x} {{
+            compatible = "st,stm32-gpio";
+            reg = <0x{spec["gpio_base"] + 0x1400:x} 0x400>;
+            gpio-controller;
+            #gpio-cells = <2>;
+        }};
+        spi1: spi@{spec["spi1_base"]:x} {{
+            compatible = "st,stm32-spi";
+            reg = <0x{spec["spi1_base"]:x} 0x400>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "disabled";
+        }};
+        fdcan1: can@{spec["fdcan1_base"]:x} {{
+            compatible = "st,stm32-fdcan";
+            reg = <0x{spec["fdcan1_base"]:x} 0x400>;
+            status = "disabled";
+        }};
+        can1: can@{spec["fdcan1_base"] + 0x400:x} {{
+            compatible = "st,stm32-bxcan";
+            reg = <0x{spec["fdcan1_base"] + 0x400:x} 0x400>;
+            status = "disabled";
+        }};
+        usart1: serial@{spec["usart1_base"]:x} {{
+            compatible = "st,stm32-usart";
+            reg = <0x{spec["usart1_base"]:x} 0x400>;
+            status = "disabled";
+        }};
+        iwdg: watchdog@{spec["iwdg_base"]:x} {{
+            compatible = "st,stm32-watchdog";
+            reg = <0x{spec["iwdg_base"]:x} 0x400>;
+            status = "disabled";
+        }};
+    }};
+}};
+
+"""
+        tmp_ovl = out_obj / "zephyr_board_merged.dts"
+        dtbo_out = out_obj / "zephyr_board.dtb"
+        tmp_ovl.write_text(soc_stub + text, encoding="utf-8")
+        dres = _run_cmd(
+            [dtc_info["path"], "-I", "dts", "-O", "dtb", "-o", str(dtbo_out), str(tmp_ovl)]
+        )
+        dtc_stderr = dres["stderr"].strip()
+        warnings = [
+            ln.strip()
+            for ln in dtc_stderr.splitlines()
+            if "Warning (" in ln or re.search(r"\bWarning\b", ln)
+        ]
+        warning_count = len(warnings)
+        dtc_compiled = dres["returncode"] == 0 and dtbo_out.is_file()
+        dtbo_bytes = dtbo_out.stat().st_size if dtc_compiled else 0
+
+    dtc_ok = (dtc_compiled and warning_count == 0) if dtc_info.get("status") == "installed" else True
+    ok = balanced and has_sha and has_aliases and dtc_ok
+    return {
+        "ok": ok,
+        "exists": True,
+        "path": str(ovl_path),
+        "bytes": ovl_path.stat().st_size,
+        "balanced_delimiters": balanced,
+        "contract_sha_locked": has_sha,
+        "dtc_compiled": dtc_compiled,
+        "dtbo_bytes": dtbo_bytes,
+        "warning_count": warning_count,
+        "stderr": dtc_stderr,
+    }
+
+
+def _validate_openocd_cfg(contract: dict[str, Any], fw_root: Path) -> dict[str, Any]:
+    """Validate firmware/flash/flash_openocd.cfg SWD 1x4 pinout, target cfg, and flash/verify cmds."""
+    cfg_path = fw_root / "flash" / "flash_openocd.cfg"
+    if not cfg_path.is_file():
+        return {"ok": False, "exists": False, "error": "Missing flash/flash_openocd.cfg"}
+
+    text = cfg_path.read_text(encoding="utf-8")
+    spec = cortex_m_target_spec(contract)
+    checks = {
+        "contract_sha_locked": contract["contract_sha256"] in text,
+        "swd_1x4_documented": all(tok in text for tok in ("Pin 1: VREF", "Pin 2: GND", "Pin 3: SWDIO", "Pin 4: SWCLK")),
+        "target_cfg_present": spec["openocd_target"] in text,
+        "flash_write_cmd": "flash write_image erase" in text,
+        "verify_image_cmd": "verify_image" in text,
+    }
+    return {
+        "ok": all(checks.values()),
+        "exists": True,
+        "path": str(cfg_path),
+        "bytes": cfg_path.stat().st_size,
+        "target_cfg": spec["openocd_target"],
+        "checks": checks,
+    }
+
+
 def compile_and_measure(
     contract: dict[str, Any],
     firmware_dir: str | Path,
@@ -1223,16 +1601,89 @@ def compile_and_measure(
         if target_arch == "aarch64"
         else "qemu-system-arm"
     )
-    qemu_status = {
+    qemu_installed = toolchains.get(qemu_tool, {}).get("status") == "installed"
+    qemu_status: dict[str, Any] = {
         "emulator": qemu_tool,
-        "status": toolchains.get(qemu_tool, {}).get("status", "not_installed"),
+        "status": "installed" if qemu_installed else "not_installed",
         "executed": False,
         "note": (
             f"{qemu_tool} is not_installed; register/bus-level C VHIL closed-loop testbench executed instead."
-            if toolchains.get(qemu_tool, {}).get("status") != "installed"
+            if not qemu_installed
             else "Available on host"
         ),
     }
+
+    # Cortex-M bare-metal link (.elf/.bin/.hex), Zephyr overlay, OpenOCD cfg & real QEMU ARM SIL
+    is_cm = is_cortex_m_contract(contract)
+    baremetal_image: dict[str, Any] | None = None
+    zephyr_overlay: dict[str, Any] | None = None
+    openocd_cfg: dict[str, Any] | None = None
+    qemu_arm_sil: dict[str, Any] | None = None
+
+    if is_cm:
+        zephyr_overlay = _validate_zephyr_overlay(contract, fw_root, out_obj, dtc_info)
+        openocd_cfg = _validate_openocd_cfg(contract, fw_root)
+
+        arm_gcc_info = toolchains.get("arm-none-eabi-gcc", {})
+        if arm_gcc_info.get("status") == "installed" and arm_gcc_info.get("path"):
+            arm_cc = arm_gcc_info["path"]
+            arm_size = _find_sibling_tool(arm_cc, "arm-none-eabi-size")
+            arm_objdump = _find_sibling_tool(arm_cc, "arm-none-eabi-objdump")
+            baremetal_image = _build_cortex_m_baremetal_image(
+                contract=contract,
+                fw_root=fw_root,
+                out_obj=out_obj,
+                arm_gcc=arm_cc,
+                size_bin=arm_size,
+                objdump_bin=arm_objdump,
+            )
+            if qemu_installed and toolchains["qemu-system-arm"].get("path"):
+                qemu_arm_sil = run_qemu_arm_sil(
+                    contract=contract,
+                    fw_root=fw_root,
+                    obj_dir=out_obj,
+                    arm_gcc=arm_cc,
+                    qemu_arm=toolchains["qemu-system-arm"]["path"],
+                    timeout_s=10,
+                )
+                qemu_status = {
+                    "emulator": "qemu-system-arm",
+                    "status": "installed",
+                    "executed": bool(qemu_arm_sil.get("executed")),
+                    "ok": bool(qemu_arm_sil.get("ok")),
+                    "machine": qemu_arm_sil.get("machine"),
+                    "exit_code": qemu_arm_sil.get("exit_code"),
+                    "run_elapsed_ms": qemu_arm_sil.get("run_elapsed_ms"),
+                }
+            else:
+                qemu_arm_sil = {
+                    "ok": False,
+                    "executed": False,
+                    "status": "not_installed",
+                    "note": "qemu-system-arm is not_installed on this host",
+                }
+        else:
+            baremetal_image = {
+                "ok": False,
+                "status": "not_installed",
+                "note": "arm-none-eabi-gcc is not_installed on this host",
+            }
+            qemu_arm_sil = {
+                "ok": False,
+                "executed": False,
+                "status": "not_installed",
+                "note": "arm-none-eabi-gcc is not_installed on this host",
+            }
+
+    cm_gates_ok = True
+    if is_cm:
+        cm_gates_ok = bool(zephyr_overlay and zephyr_overlay["ok"]) and bool(
+            openocd_cfg and openocd_cfg["ok"]
+        )
+        if toolchains.get("arm-none-eabi-gcc", {}).get("status") == "installed":
+            cm_gates_ok = cm_gates_ok and bool(baremetal_image and baremetal_image["ok"])
+            if qemu_installed:
+                cm_gates_ok = cm_gates_ok and bool(qemu_arm_sil and qemu_arm_sil["ok"])
 
     build_ok = (
         compile_ok
@@ -1240,9 +1691,10 @@ def compile_and_measure(
         and len(libc_leaks) == 0
         and (cross_status["compiled"] if cross_installed else True)
         and (dtc_status["compiled"] if dtc_installed else True)
+        and cm_gates_ok
     )
 
-    return {
+    result: dict[str, Any] = {
         "ok": build_ok,
         "compiler_flags": freestanding_flags,
         "freestanding_objects": obj_reports,
@@ -1254,6 +1706,12 @@ def compile_and_measure(
         "dts_binary_compile": dtc_status,
         "qemu_emulation": qemu_status,
     }
+    if is_cm:
+        result["baremetal_image"] = baremetal_image
+        result["zephyr_overlay"] = zephyr_overlay
+        result["openocd_cfg"] = openocd_cfg
+        result["qemu_arm_sil"] = qemu_arm_sil
+    return result
 
 
 def run_vhil_testbench(vhil_exe: str | Path) -> dict[str, Any]:
@@ -1334,6 +1792,8 @@ def validate_firmware(
             "build": build,
             "vhil": vhil,
         }
+        if "qemu_arm_sil" in build:
+            report["qemu_arm_sil"] = build["qemu_arm_sil"]
 
     if report_path is not None:
         rpath = Path(report_path)

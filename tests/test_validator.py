@@ -89,11 +89,13 @@ def test_rpi5_end_to_end_validation_and_vhil(tmp_path: Path) -> None:
         "csi0: csi@7d51a000",
     ):
         assert token in dts_text
+    assert "baremetal_image" not in build
+    assert "qemu_arm_sil" not in build
     if shutil.which("dtc"):
         assert dtb["tool_status"] == "installed"
         assert dtb["status"] == "ok"
         assert dtb["compiled"] is True
-        assert dtb["dtb_bytes"] > 0
+        assert dtb["dtb_bytes"] == 7514
         assert dtb["warning_count"] == 0
         assert dtb["stderr"] == ""
     else:
@@ -159,6 +161,55 @@ def test_stm32_secondary_board_compiles_and_passes_vhil(tmp_path: Path) -> None:
     else:
         assert dtb["status"] == "not_installed"
         assert dtb["compiled"] is False
+
+    # Cortex-M bare-metal image (.elf/.bin/.hex + .aifw_manifest), Zephyr overlay, OpenOCD & QEMU ARM SIL
+    ovl = rep["build"]["zephyr_overlay"]
+    assert ovl["ok"] is True
+    assert ovl["contract_sha_locked"] is True
+    if shutil.which("dtc"):
+        assert ovl["dtc_compiled"] is True
+        assert ovl["warning_count"] == 0
+        assert ovl["dtbo_bytes"] > 0
+
+    ocd = rep["build"]["openocd_cfg"]
+    assert ocd["ok"] is True
+    assert ocd["target_cfg"] == "target/stm32g4x.cfg"
+
+    bm = rep["build"]["baremetal_image"]
+    if shutil.which("arm-none-eabi-gcc"):
+        assert bm["ok"] is True
+        assert bm["elf_bytes"] > 0
+        assert bm["bin_bytes"] > 0
+        assert bm["hex_bytes"] > 0
+        assert Path(bm["elf_path"]).is_file()
+        assert Path(bm["bin_path"]).is_file()
+        assert Path(bm["hex_path"]).is_file()
+        assert bm["manifest_sha_verified"] is True
+        assert c["contract_sha256"].encode("ascii") in Path(bm["bin_path"]).read_bytes()
+        assert bm["footprint"]["manifest_bytes"] > 0
+        assert 0.0 < bm["footprint"]["flash_pct"] < 100.0
+        assert 0.0 <= bm["footprint"]["ram_pct"] < 100.0
+        assert bm["libc_leaks"] == []
+        assert bm["elf_undefined_symbols"] == []
+    else:
+        assert bm["status"] == "not_installed"
+
+    sil = rep["build"]["qemu_arm_sil"]
+    if shutil.which("arm-none-eabi-gcc") and shutil.which("qemu-system-arm"):
+        assert sil["ok"] is True
+        assert sil["executed"] is True
+        assert sil["exit_code"] == 0
+        assert sil["machine"] == "lm3s6965evb"
+        tel = sil["telemetry"]
+        assert tel["contract_sha256"] == c["contract_sha256"]
+        assert tel["design_sha256"] == c["source_evidence"]["design_sha256"]
+        assert tel["boot_ok"] is True
+        assert tel["eeprom_ok"] is True
+        assert tel["eeprom_jedec_id"] == "0x00EF4018"
+        assert tel["factory_self_test"] == "PASS"
+        assert tel["watchdog_armed"] is True
+    else:
+        assert sil["executed"] is False
 
 
 # ==================== NEGATIVE / TAMPER INTERCEPTION TESTS ====================

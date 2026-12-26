@@ -26,6 +26,18 @@ from .contract import (
     sha256_bytes,
     verify_contract_hash,
 )
+from .cortex_m import (
+    FACTORY_TEST_C,
+    FACTORY_TEST_H,
+    MCU_BSP_H,
+    cortex_m_target_spec,
+    is_cortex_m_contract,
+    render_linker_ld,
+    render_mcu_bsp_c,
+    render_openocd_cfg,
+    render_startup_cortex_m_s,
+    render_zephyr_overlay,
+)
 
 
 def _slug(name: str) -> str:
@@ -255,17 +267,32 @@ def render_board_contract_h(contract: dict[str, Any]) -> str:
     has_hdmi = int(len(idx["hdmi_buses"]) > 0)
     has_dsi = int(len(idx["dsi_buses"]) > 0)
     has_csi = int(len(idx["csi_buses"]) > 0)
+    buses_all = contract.get("buses", {})
+    has_can = int(len(buses_all.get("can") or []) > 0)
+    has_rs485 = int(len(buses_all.get("rs485") or []) > 0)
+    has_swd = int(len(buses_all.get("swd") or []) > 0)
+    is_cm = is_cortex_m_contract(contract)
+    status_led_pin = next(
+        (p for p in mcu["pins"] if p.get("signal_class") == "led" and p.get("pin_num") is not None),
+        None,
+    )
+    has_status_led = int(status_led_pin is not None)
+    supply_rail_count = sum(1 for r in contract.get("power_rails", []) if r.get("kind") == "supply")
+    active_bus_count = sum(len(v) for v in buses_all.values())
 
     lines.extend(
         [
             "",
             "/* ================= Subsystem Feature Presence Flags ================= */",
+            f"#define BOARD_POWER_RAIL_COUNT     {supply_rail_count}U",
+            f"#define BOARD_ACTIVE_BUS_COUNT     {active_bus_count}U",
             f"#define BOARD_HAS_POWER_SEQ        {has_power_seq}",
             f"#define BOARD_HAS_PG_3V3           {int(has_pg_3v3)}",
             f"#define BOARD_HAS_EN_1V8           {int(has_en_1v8)}",
             f"#define BOARD_HAS_PG_1V1           {int(has_pg_1v1)}",
             f"#define BOARD_HAS_PWR_BTN          {int(has_pwr_btn)}",
             f"#define BOARD_HAS_LED_ACT          {int(has_led_act)}",
+            f"#define BOARD_HAS_STATUS_LED       {has_status_led}",
             f"#define BOARD_HAS_PCIE_PERST       {int(has_pcie_rst)}",
             f"#define BOARD_HAS_WIFI_RST         {int(has_wifi_rst)}",
             f"#define BOARD_HAS_FAN              {has_fan}",
@@ -277,6 +304,10 @@ def render_board_contract_h(contract: dict[str, Any]) -> str:
             f"#define BOARD_HAS_HDMI             {has_hdmi}",
             f"#define BOARD_HAS_DSI              {has_dsi}",
             f"#define BOARD_HAS_CSI              {has_csi}",
+            f"#define BOARD_HAS_CAN              {has_can}",
+            f"#define BOARD_HAS_RS485            {has_rs485}",
+            f"#define BOARD_HAS_SWD              {has_swd}",
+            f"#define BOARD_HAS_IWDG             {int(is_cm)}",
             "",
             "/* ================= Bus & Peripheral Protocol Constants ================= */",
             "#define BOARD_I2C_BUS_RTC          1U",
@@ -286,6 +317,22 @@ def render_board_contract_h(contract: dict[str, Any]) -> str:
             "#define BOARD_UART_DEFAULT_BAUD    115200UL",
         ]
     )
+
+    if status_led_pin is not None:
+        lines.append(
+            f"#define BOARD_ROLE_STATUS_LED      {status_led_pin['macro_name'].replace('BOARD_PIN_', 'BOARD_SIG_', 1)}"
+        )
+
+    if is_cm:
+        cm_spec = cortex_m_target_spec(contract)
+        lines.extend(
+            [
+                f"#define BOARD_FLASH_ORIGIN         0x{cm_spec['flash_origin']:08X}UL",
+                f"#define BOARD_FLASH_SIZE_BYTES     {cm_spec['flash_bytes']}UL",
+                f"#define BOARD_RAM_ORIGIN           0x{cm_spec['ram_origin']:08X}UL",
+                f"#define BOARD_RAM_SIZE_BYTES       {cm_spec['ram_bytes']}UL",
+            ]
+        )
 
     if has_fan:
         fb = idx["fan_bus"]
@@ -3194,6 +3241,21 @@ def generate_firmware(
         "CMakeLists.txt": CMAKE_LISTS_TXT.format(board_c_name=board_c_name),
     }
 
+    is_cm = is_cortex_m_contract(contract)
+    if is_cm:
+        files.update(
+            {
+                "arch/startup_cortex_m.S": render_startup_cortex_m_s(contract),
+                "arch/linker.ld": render_linker_ld(contract),
+                "include/factory_test.h": FACTORY_TEST_H,
+                "src/factory_test.c": FACTORY_TEST_C,
+                "include/mcu_bsp.h": MCU_BSP_H,
+                "src/mcu_bsp.c": render_mcu_bsp_c(contract),
+                "zephyr/board.overlay": render_zephyr_overlay(contract),
+                "flash/flash_openocd.cfg": render_openocd_cfg(contract),
+            }
+        )
+
     written: list[dict[str, Any]] = []
     for rel, content in files.items():
         fpath = out_root / rel
@@ -3233,6 +3295,21 @@ def generate_firmware(
         ],
         "files": written,
     }
+    if is_cm:
+        cm_spec = cortex_m_target_spec(contract)
+        manifest["cortex_m_baremetal"] = {
+            "family": cm_spec["family"],
+            "cpu": cm_spec["cpu"],
+            "flash_origin": f"0x{cm_spec['flash_origin']:08X}",
+            "flash_bytes": cm_spec["flash_bytes"],
+            "ram_origin": f"0x{cm_spec['ram_origin']:08X}",
+            "ram_bytes": cm_spec["ram_bytes"],
+            "startup": "arch/startup_cortex_m.S",
+            "linker_script": "arch/linker.ld",
+            "bsp_sources": ["src/mcu_bsp.c", "src/factory_test.c"],
+            "zephyr_overlay": "zephyr/board.overlay",
+            "openocd_cfg": "flash/flash_openocd.cfg",
+        }
     manifest_path = out_root / "firmware_manifest.json"
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

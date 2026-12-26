@@ -102,7 +102,7 @@ def test_generate_rpi5_firmware_and_dts(tmp_path: Path) -> None:
 def test_stm32_dts_omits_display_and_camera_nodes(tmp_path: Path) -> None:
     c = extract_contract(STM32_DIR / "design.json")
     fw_dir = tmp_path / "stm32_fw"
-    generate_firmware(c, fw_dir)
+    manifest = generate_firmware(c, fw_dir)
     dts_files = list((fw_dir / "dts").glob("*.dts"))
     assert len(dts_files) == 1
     dts = dts_files[0].read_text(encoding="utf-8")
@@ -115,6 +115,47 @@ def test_stm32_dts_omits_display_and_camera_nodes(tmp_path: Path) -> None:
         "csi0",
     ):
         assert forbidden not in dts, f"Non-display STM32 DTS unexpectedly contains '{forbidden}'"
+
+    # Cortex-M bare-metal artifacts, Zephyr overlay & OpenOCD config must be generated
+    assert "cortex_m_baremetal" in manifest
+    for rel in (
+        "arch/startup_cortex_m.S",
+        "arch/linker.ld",
+        "include/factory_test.h",
+        "src/factory_test.c",
+        "include/mcu_bsp.h",
+        "src/mcu_bsp.c",
+        "zephyr/board.overlay",
+        "flash/flash_openocd.cfg",
+    ):
+        assert (fw_dir / rel).is_file(), f"Missing Cortex-M generated artifact {rel}"
+
+    ld_text = (fw_dir / "arch" / "linker.ld").read_text(encoding="utf-8")
+    assert "ORIGIN = 0x08000000, LENGTH = 128K" in ld_text
+    assert "ORIGIN = 0x20000000, LENGTH = 32K" in ld_text
+    assert ".aifw_manifest" in ld_text
+
+    bsp_text = (fw_dir / "src" / "mcu_bsp.c").read_text(encoding="utf-8")
+    assert "0x40021000UL" in bsp_text
+    assert "0x48000000UL" in bsp_text
+    assert "0x40003000UL" in bsp_text
+    assert "iwdg_init_and_kick" in bsp_text
+
+    ovl_text = (fw_dir / "zephyr" / "board.overlay").read_text(encoding="utf-8")
+    for tok in ("aliases {", "&leds {", "&spi1 {", "&fdcan1 {", "&usart1 {", "&iwdg {"):
+        assert tok in ovl_text
+
+    cfg_text = (fw_dir / "flash" / "flash_openocd.cfg").read_text(encoding="utf-8")
+    for tok in (
+        "Pin 1: VREF",
+        "Pin 2: GND",
+        "Pin 3: SWDIO",
+        "Pin 4: SWCLK",
+        "target/stm32g4x.cfg",
+        "flash write_image erase",
+        "verify_image",
+    ):
+        assert tok in cfg_text
 
 
 def test_codegen_refuses_tampered_contract_hash(tmp_path: Path) -> None:

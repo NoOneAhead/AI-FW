@@ -226,6 +226,26 @@ CONTROLLER_MPN_FAMILIES: list[tuple[str, dict[str, Any]]] = [
         },
     ),
     (
+        "STM32F4",
+        {
+            "arch": "arm-cortex-m4",
+            "cpu": "cortex-m4",
+            "vendor": "st",
+            "dt_compatible": "st,stm32f4",
+            "recommended_cross_cc": "arm-none-eabi-gcc",
+        },
+    ),
+    (
+        "STM32G0",
+        {
+            "arch": "arm-cortex-m0+",
+            "cpu": "cortex-m0plus",
+            "vendor": "st",
+            "dt_compatible": "st,stm32g0",
+            "recommended_cross_cc": "arm-none-eabi-gcc",
+        },
+    ),
+    (
         "STM32F1",
         {
             "arch": "arm-cortex-m3",
