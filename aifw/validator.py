@@ -502,6 +502,40 @@ def _audit_c_or_h_file(
     return violations
 
 
+def _extract_dts_node_blocks(text: str) -> list[dict[str, Any]]:
+    """Extract labeled DTS node blocks (`label: node@addr { ... };`) with balanced braces."""
+    blocks: list[dict[str, Any]] = []
+    for m in re.finditer(
+        r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_,.-]+(?:@[0-9a-fA-F]+)?)\s*\{",
+        text,
+        re.MULTILINE,
+    ):
+        label = m.group(1)
+        node_name = m.group(2)
+        brace_start = text.find("{", m.start())
+        depth = 0
+        i = brace_start
+        n = len(text)
+        while i < n:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append(
+                        {
+                            "label": label,
+                            "node_name": node_name,
+                            "start": m.start(),
+                            "line": _line_number(text, m.start()),
+                            "body": text[brace_start + 1 : i],
+                        }
+                    )
+                    break
+            i += 1
+    return blocks
+
+
 def _audit_dts_file(
     contract: dict[str, Any], rel_path: str, dts_path: Path
 ) -> list[dict[str, Any]]:
@@ -646,6 +680,140 @@ def _audit_dts_file(
                     "found": int(block_m.group(1)),
                     "expected": exp_hz,
                     "message": f"DTS clock {ref} frequency {block_m.group(1)} Hz != contract {exp_hz} Hz",
+                }
+            )
+
+    # 5. Verify every aifw,part-ref in DTS exists in hardware_contract.json
+    valid_part_refs: set[str] = {str(contract["mcu"]["ref"])}
+    for p in contract.get("peripherals", []):
+        if p.get("ref"):
+            valid_part_refs.add(str(p["ref"]))
+    for clk in contract.get("clocks", []):
+        if clk.get("ref"):
+            valid_part_refs.add(str(clk["ref"]))
+    for rail in contract.get("power_rails", []):
+        for reg in rail.get("regulators", []):
+            if reg.get("ref"):
+                valid_part_refs.add(str(reg["ref"]))
+    for blist in contract.get("buses", {}).values():
+        for b in blist:
+            for peer in b.get("peers", []):
+                if peer.get("ref"):
+                    valid_part_refs.add(str(peer["ref"]))
+
+    for m in re.finditer(r'aifw,part-ref\s*=\s*"([^"]*)"\s*;', text):
+        part_ref = m.group(1)
+        if part_ref not in valid_part_refs:
+            violations.append(
+                {
+                    "code": "dts_hallucinated_part_ref",
+                    "file": rel_path,
+                    "line": _line_number(text, m.start()),
+                    "part_ref": part_ref,
+                    "message": f"DTS aifw,part-ref '{part_ref}' does not exist in hardware_contract.json",
+                }
+            )
+
+    # 6. Verify display/camera nodes (hdmi / dsi / csi) exact pins, peers, and signal_coverage
+    blocks = _extract_dts_node_blocks(text)
+    blocks_by_label = {b["label"]: b for b in blocks}
+    expected_media_labels: set[str] = set()
+    media_specs = (
+        ("hdmi", "aifw,hdmi-tx"),
+        ("dsi", "aifw,mipi-dsi"),
+        ("csi", "aifw,mipi-csi"),
+    )
+    for btype, _compat in media_specs:
+        for i, bus in enumerate(contract.get("buses", {}).get(btype, [])):
+            raw_ident = re.sub(r"[^A-Za-z0-9]+", "_", bus["name"].strip()).strip("_").lower()
+            label = raw_ident if re.fullmatch(rf"{btype}\d+", raw_ident) else f"{btype}{i}"
+            expected_media_labels.add(label)
+            expected_pins = {
+                int(sig["mcu_pin_num"])
+                for sig in bus.get("signals", {}).values()
+                if sig.get("mcu_pin_num") is not None
+            }
+            expected_peers = {p["ref"] for p in bus.get("peers", []) if p.get("ref")}
+
+            blk = blocks_by_label.get(label)
+            if blk is None:
+                violations.append(
+                    {
+                        "code": "dts_missing_bus_node",
+                        "file": rel_path,
+                        "bus_type": btype,
+                        "bus": bus["name"],
+                        "label": label,
+                        "message": f"DTS is missing required {btype} node '{label}' for contract bus {bus['name']}",
+                    }
+                )
+                continue
+
+            body = blk["body"]
+            m_pins = re.search(r"aifw,pins\s*=\s*<([0-9\s]+)>", body)
+            found_pins = {int(tok) for tok in m_pins.group(1).split()} if m_pins else set()
+            if found_pins != expected_pins:
+                violations.append(
+                    {
+                        "code": "dts_bus_pin_mismatch",
+                        "file": rel_path,
+                        "line": blk["line"],
+                        "bus_type": btype,
+                        "bus": bus["name"],
+                        "label": label,
+                        "found": sorted(found_pins),
+                        "expected": sorted(expected_pins),
+                        "message": f"DTS {label} aifw,pins {sorted(found_pins)} != contract {sorted(expected_pins)}",
+                    }
+                )
+
+            m_ref = re.search(r'aifw,part-ref\s*=\s*"([^"]*)"\s*;', body)
+            if expected_peers:
+                found_ref = m_ref.group(1) if m_ref else None
+                if found_ref not in expected_peers:
+                    violations.append(
+                        {
+                            "code": "dts_part_ref_mismatch",
+                            "file": rel_path,
+                            "line": blk["line"],
+                            "bus_type": btype,
+                            "bus": bus["name"],
+                            "label": label,
+                            "found": found_ref,
+                            "expected": sorted(expected_peers),
+                            "message": f"DTS {label} aifw,part-ref '{found_ref}' does not match contract peers {sorted(expected_peers)}",
+                        }
+                    )
+
+            if btype == "hdmi" and bus.get("signal_coverage"):
+                m_cov = re.search(r'aifw,signal-coverage\s*=\s*"([^"]*)"\s*;', body)
+                found_cov = m_cov.group(1) if m_cov else None
+                if found_cov != bus["signal_coverage"]:
+                    violations.append(
+                        {
+                            "code": "dts_signal_coverage_mismatch",
+                            "file": rel_path,
+                            "line": blk["line"],
+                            "bus": bus["name"],
+                            "label": label,
+                            "found": found_cov,
+                            "expected": bus["signal_coverage"],
+                            "message": f"DTS {label} aifw,signal-coverage '{found_cov}' != contract '{bus['signal_coverage']}'",
+                        }
+                    )
+
+    media_compats = {compat for _, compat in media_specs}
+    for blk in blocks:
+        m_comp = re.search(r'compatible\s*=\s*"([^"]+)"', blk["body"])
+        if m_comp and m_comp.group(1) in media_compats and blk["label"] not in expected_media_labels:
+            violations.append(
+                {
+                    "code": "dts_hallucinated_bus_node",
+                    "file": rel_path,
+                    "line": blk["line"],
+                    "label": blk["label"],
+                    "compatible": m_comp.group(1),
+                    "message": f"DTS node '{blk['label']}' ({m_comp.group(1)}) does not exist in hardware_contract.json",
                 }
             )
 

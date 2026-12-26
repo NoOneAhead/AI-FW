@@ -12,6 +12,7 @@ from aifw.codegen import generate_firmware
 from aifw.contract import extract_contract
 
 RPI5_DIR = Path(r"E:\Project\AI-EDA\build\raspberry-pi-5-8L")
+STM32_DIR = Path(r"E:\Project\AI-EDA\build\stm32-industrial-can-rs485-usbc-4L")
 
 
 def test_generate_rpi5_firmware_and_dts(tmp_path: Path) -> None:
@@ -73,6 +74,47 @@ def test_generate_rpi5_firmware_and_dts(tmp_path: Path) -> None:
     assert 'compatible = "nxp,pcf85063a";' in dts
     assert 'compatible = "winbond,w25q128jv", "jedec,spi-nor";' in dts
     assert 'compatible = "ti,dp83848", "ethernet-phy-ieee802.3-c22";' in dts
+
+    # Display & camera aliases + /soc nodes
+    assert "hdmi0 = &hdmi0;" in dts
+    assert "hdmi1 = &hdmi1;" in dts
+    assert "dsi0 = &dsi0;" in dts
+    assert "csi0 = &csi0;" in dts
+    assert "hdmi0: hdmi@7ef00700 {" in dts
+    assert "hdmi1: hdmi@7ef05700 {" in dts
+    assert 'compatible = "aifw,hdmi-tx";' in dts
+    assert 'aifw,part-ref = "J_HDMI0";' in dts
+    assert 'aifw,part-ref = "J_HDMI1";' in dts
+    assert "aifw,pins = <243 244 245 246>;" in dts
+    assert "aifw,pins = <247 248 249 250>;" in dts
+    assert 'aifw,signal-coverage = "partial_tmds_2lane";' in dts
+    assert "dsi0: dsi@7d518000 {" in dts
+    assert 'compatible = "aifw,mipi-dsi";' in dts
+    assert 'aifw,part-ref = "J_DSI1";' in dts
+    assert "aifw,pins = <253 221>;" in dts
+    assert "csi0: csi@7d51a000 {" in dts
+    assert 'compatible = "aifw,mipi-csi";' in dts
+    assert 'aifw,part-ref = "J_CSI0";' in dts
+    assert "aifw,pins = <251 252>;" in dts
+    assert dts.count("aifw,i2c-ctrl = <&i2c1>;") == 2
+
+
+def test_stm32_dts_omits_display_and_camera_nodes(tmp_path: Path) -> None:
+    c = extract_contract(STM32_DIR / "design.json")
+    fw_dir = tmp_path / "stm32_fw"
+    generate_firmware(c, fw_dir)
+    dts_files = list((fw_dir / "dts").glob("*.dts"))
+    assert len(dts_files) == 1
+    dts = dts_files[0].read_text(encoding="utf-8")
+    for forbidden in (
+        "aifw,hdmi-tx",
+        "aifw,mipi-dsi",
+        "aifw,mipi-csi",
+        "hdmi0",
+        "dsi0",
+        "csi0",
+    ):
+        assert forbidden not in dts, f"Non-display STM32 DTS unexpectedly contains '{forbidden}'"
 
 
 def test_codegen_refuses_tampered_contract_hash(tmp_path: Path) -> None:

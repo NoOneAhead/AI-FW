@@ -81,6 +81,14 @@ def test_rpi5_end_to_end_validation_and_vhil(tmp_path: Path) -> None:
         assert cross["compiled"] is False
 
     dtb = build["dtb_build"]
+    dts_text = (fw_dir / "dts" / "raspberry-pi-5-8l.dts").read_text(encoding="utf-8")
+    for token in (
+        "hdmi0: hdmi@7ef00700",
+        "hdmi1: hdmi@7ef05700",
+        "dsi0: dsi@7d518000",
+        "csi0: csi@7d51a000",
+    ):
+        assert token in dts_text
     if shutil.which("dtc"):
         assert dtb["tool_status"] == "installed"
         assert dtb["status"] == "ok"
@@ -267,3 +275,29 @@ def test_negative_tampered_contract_json_is_blocked(tmp_path: Path) -> None:
     assert audit["ok"] is False
     codes = {v["code"] for v in audit["violations"]}
     assert "contract_json_tampered" in codes
+
+
+def test_negative_tampered_display_camera_dts_is_blocked(tmp_path: Path) -> None:
+    cfile, fw_dir = _setup_rpi5(tmp_path)
+    dts_path = fw_dir / "dts" / "raspberry-pi-5-8l.dts"
+    dts = dts_path.read_text(encoding="utf-8")
+    # 1. Swap a valid pin onto hdmi0 (pin 246 -> 41, which IS a valid MCU pin FAN_PWM)
+    tampered = dts.replace("aifw,pins = <243 244 245 246>;", "aifw,pins = <243 244 245 41>;", 1)
+    # 2. Tamper dsi0 part-ref to a hallucinated connector
+    tampered = tampered.replace('aifw,part-ref = "J_DSI1";', 'aifw,part-ref = "J_FAKE_DSI";', 1)
+    # 3. Fabricate full 4-lane coverage on hdmi1
+    tampered = tampered.replace(
+        'aifw,signal-coverage = "partial_tmds_2lane";',
+        'aifw,signal-coverage = "full_tmds_4lane";',
+        1,
+    )
+    assert tampered != dts
+    dts_path.write_text(tampered, encoding="utf-8")
+
+    audit = audit_firmware(cfile, fw_dir)
+    assert audit["ok"] is False
+    codes = {v["code"] for v in audit["violations"]}
+    assert "dts_bus_pin_mismatch" in codes
+    assert "dts_hallucinated_part_ref" in codes
+    assert "dts_part_ref_mismatch" in codes
+    assert "dts_signal_coverage_mismatch" in codes

@@ -556,11 +556,11 @@ def _classify_signal(net: str, site_name: str, role: str) -> str:
         return "ddr"
     if n.startswith("USB"):
         return "usb"
-    if n.startswith("HDMI"):
+    if re.match(r"^HDMI\d*_", n):
         return "hdmi"
-    if n.startswith("CSI_"):
+    if re.match(r"^CSI\d*_", n):
         return "csi"
-    if n.startswith("DSI_"):
+    if re.match(r"^DSI\d*_", n):
         return "dsi"
     if n.startswith("CAN"):
         return "can"
@@ -886,6 +886,9 @@ def _extract_buses_and_peripherals(
         "rs485": [],
         "swd": [],
         "ddr": [],
+        "hdmi": [],
+        "dsi": [],
+        "csi": [],
     }
 
     # 1. I2C buses
@@ -1099,6 +1102,125 @@ def _extract_buses_and_peripherals(
         nets = [v["net"] for v in ddr_sigs.values()]
         buses["ddr"].append(
             {"name": "DDR0", "signals": ddr_sigs, "peers": _peers_for_nets(nets)}
+        )
+
+    # Map peers attached to extracted I2C buses so display/camera connectors can record control_i2c
+    peer_to_i2c: dict[str, str] = {}
+    for ib in buses["i2c"]:
+        for peer in ib["peers"]:
+            if peer["ref"] not in peer_to_i2c:
+                peer_to_i2c[peer["ref"]] = ib["name"]
+
+    # 13. HDMI Display Outputs
+    hdmi_groups: dict[str, dict[str, Any]] = collections.defaultdict(dict)
+    for net, info in mcu_net_pin.items():
+        m = re.match(
+            r"^HDMI(\d*)_(CLK_P|CLK_N|D\d+_P|D\d+_N|HPD|CEC|DDC_SCL|DDC_SDA)$",
+            net,
+            re.IGNORECASE,
+        )
+        if m:
+            ch = m.group(1) or "0"
+            bus_name = f"HDMI{ch}"
+            hdmi_groups[bus_name][m.group(2).lower()] = info
+
+    canonical_hdmi_signals = (
+        "clk_p",
+        "clk_n",
+        "d0_p",
+        "d0_n",
+        "d1_p",
+        "d1_n",
+        "d2_p",
+        "d2_n",
+        "ddc_scl",
+        "ddc_sda",
+        "hpd",
+    )
+    for bus_name, sigs in sorted(
+        hdmi_groups.items(), key=lambda kv: (int(kv[0][4:]), kv[0])
+    ):
+        nets = [v["net"] for v in sigs.values()]
+        complete_tmds_pairs = [
+            lane
+            for lane in ("clk", "d0", "d1", "d2")
+            if f"{lane}_p" in sigs and f"{lane}_n" in sigs
+        ]
+        if len(complete_tmds_pairs) == 4:
+            signal_coverage = "full_tmds_4lane"
+        elif complete_tmds_pairs:
+            signal_coverage = f"partial_tmds_{len(complete_tmds_pairs)}lane"
+        else:
+            signal_coverage = "partial_tmds_incomplete"
+        missing_signals = [k for k in canonical_hdmi_signals if k not in sigs]
+        buses["hdmi"].append(
+            {
+                "name": bus_name,
+                "signals": sigs,
+                "peers": _peers_for_nets(nets),
+                "signal_coverage": signal_coverage,
+                "missing_signals": missing_signals,
+            }
+        )
+
+    # 14. MIPI-DSI Display Interfaces
+    dsi_groups: dict[str, dict[str, Any]] = collections.defaultdict(dict)
+    for net, info in mcu_net_pin.items():
+        m = re.match(
+            r"^DSI(\d*)_(CLK|CLK_P|CLK_N|D\d+|D\d+_P|D\d+_N|TE|RST_N)$",
+            net,
+            re.IGNORECASE,
+        )
+        if m:
+            ch = m.group(1) or "0"
+            bus_name = f"DSI{ch}"
+            dsi_groups[bus_name][m.group(2).lower()] = info
+    for bus_name, sigs in sorted(
+        dsi_groups.items(), key=lambda kv: (int(kv[0][3:]), kv[0])
+    ):
+        nets = [v["net"] for v in sigs.values()]
+        peers = _peers_for_nets(nets)
+        control_i2c = next(
+            (peer_to_i2c[p["ref"]] for p in peers if p["ref"] in peer_to_i2c),
+            None,
+        )
+        buses["dsi"].append(
+            {
+                "name": bus_name,
+                "signals": sigs,
+                "peers": peers,
+                "control_i2c": control_i2c,
+            }
+        )
+
+    # 15. MIPI-CSI Camera Interfaces
+    csi_groups: dict[str, dict[str, Any]] = collections.defaultdict(dict)
+    for net, info in mcu_net_pin.items():
+        m = re.match(
+            r"^CSI(\d*)_(CLK|CLK_P|CLK_N|D\d+|D\d+_P|D\d+_N|RST_N|PWDN)$",
+            net,
+            re.IGNORECASE,
+        )
+        if m:
+            ch = m.group(1) or "0"
+            bus_name = f"CSI{ch}"
+            csi_groups[bus_name][m.group(2).lower()] = info
+    for bus_name, sigs in sorted(
+        csi_groups.items(), key=lambda kv: (int(kv[0][3:]), kv[0])
+    ):
+        nets = [v["net"] for v in sigs.values()]
+        peers = _peers_for_nets(nets)
+        control_i2c = next(
+            (peer_to_i2c[p["ref"]] for p in peers if p["ref"] in peer_to_i2c),
+            None,
+        )
+        buses["csi"].append(
+            {
+                "name": bus_name,
+                "signals": sigs,
+                "peers": peers,
+                "control_i2c": control_i2c,
+            }
         )
 
     # Full slave & connector peripheral catalog (non-MCU, non-passive)

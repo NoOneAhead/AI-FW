@@ -32,6 +32,30 @@ def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or "board"
 
 
+def _bus_dts_label(prefix: str, bus_name: str, fallback_idx: int) -> str:
+    ident = sanitize_c_ident(bus_name).lower()
+    if re.fullmatch(rf"{re.escape(prefix)}\d+", ident):
+        return ident
+    return f"{prefix}{fallback_idx}"
+
+
+def _ordered_bus_pins(signals: dict[str, Any], preferred_order: tuple[str, ...]) -> list[str]:
+    seen: set[str] = set()
+    ordered_keys: list[str] = []
+    for k in preferred_order:
+        if k in signals:
+            ordered_keys.append(k)
+            seen.add(k)
+    for k in sorted(signals):
+        if k not in seen:
+            ordered_keys.append(k)
+    return [
+        str(signals[k]["mcu_pin"])
+        for k in ordered_keys
+        if signals[k].get("mcu_pin_num") is not None
+    ]
+
+
 def _contract_index(contract: dict[str, Any]) -> dict[str, Any]:
     """Build quick lookup tables from a verified HardwareContract/1."""
     mcu = contract["mcu"]
@@ -83,6 +107,9 @@ def _contract_index(contract: dict[str, Any]) -> dict[str, Any]:
 
     fan_bus = (buses.get("pwm_fan") or [None])[0]
     pcie_bus = (buses.get("pcie") or [None])[0]
+    hdmi_buses = buses.get("hdmi") or []
+    dsi_buses = buses.get("dsi") or []
+    csi_buses = buses.get("csi") or []
     wifi_bus = next((b for b in buses.get("sdio", []) if "WIFI" in b["name"].upper()), None)
     sd_bus = next((b for b in buses.get("sdio", []) if "WIFI" not in b["name"].upper()), None)
     uart0_bus = next((b for b in buses.get("uart", []) if b["name"].upper() == "UART0"), None)
@@ -105,6 +132,9 @@ def _contract_index(contract: dict[str, Any]) -> dict[str, Any]:
         "eth_peer": eth_peer,
         "fan_bus": fan_bus,
         "pcie_bus": pcie_bus,
+        "hdmi_buses": hdmi_buses,
+        "dsi_buses": dsi_buses,
+        "csi_buses": csi_buses,
         "wifi_bus": wifi_bus,
         "sd_bus": sd_bus,
         "uart0_bus": uart0_bus,
@@ -222,6 +252,9 @@ def render_board_contract_h(contract: dict[str, Any]) -> str:
     has_eth_phy = int(idx["eth_bus"] is not None and idx["eth_peer"] is not None)
     has_uart0 = int(idx["uart0_bus"] is not None)
     has_dbg_uart = int(idx["dbg_uart_bus"] is not None)
+    has_hdmi = int(len(idx["hdmi_buses"]) > 0)
+    has_dsi = int(len(idx["dsi_buses"]) > 0)
+    has_csi = int(len(idx["csi_buses"]) > 0)
 
     lines.extend(
         [
@@ -241,6 +274,9 @@ def render_board_contract_h(contract: dict[str, Any]) -> str:
             f"#define BOARD_HAS_ETH_PHY          {has_eth_phy}",
             f"#define BOARD_HAS_UART0            {has_uart0}",
             f"#define BOARD_HAS_DBG_UART         {has_dbg_uart}",
+            f"#define BOARD_HAS_HDMI             {has_hdmi}",
+            f"#define BOARD_HAS_DSI              {has_dsi}",
+            f"#define BOARD_HAS_CSI              {has_csi}",
             "",
             "/* ================= Bus & Peripheral Protocol Constants ================= */",
             "#define BOARD_I2C_BUS_RTC          1U",
@@ -393,16 +429,32 @@ def render_dts(contract: dict[str, Any]) -> str:
                 '        stdout-path = "serial1:115200n8";',
                 "    };",
                 "",
-                "    aliases {",
-                "        serial1 = &dbg_uart;",
             ]
         )
-        if idx["uart0_bus"] is not None:
-            lines.append("        serial0 = &uart0;")
-        if idx["i2c_bus"] is not None:
-            lines.append("        i2c1 = &i2c1;")
-        if idx["eth_bus"] is not None:
-            lines.append("        ethernet0 = &eth0;")
+
+    alias_entries: list[str] = []
+    if idx["dbg_uart_bus"] is not None:
+        alias_entries.append("serial1 = &dbg_uart;")
+    if idx["uart0_bus"] is not None:
+        alias_entries.append("serial0 = &uart0;")
+    if idx["i2c_bus"] is not None:
+        alias_entries.append("i2c1 = &i2c1;")
+    if idx["eth_bus"] is not None:
+        alias_entries.append("ethernet0 = &eth0;")
+    for i, hb in enumerate(idx["hdmi_buses"]):
+        hlabel = _bus_dts_label("hdmi", hb["name"], i)
+        alias_entries.append(f"{hlabel} = &{hlabel};")
+    for i, db in enumerate(idx["dsi_buses"]):
+        dlabel = _bus_dts_label("dsi", db["name"], i)
+        alias_entries.append(f"{dlabel} = &{dlabel};")
+    for i, cb in enumerate(idx["csi_buses"]):
+        clabel = _bus_dts_label("csi", cb["name"], i)
+        alias_entries.append(f"{clabel} = &{clabel};")
+
+    if alias_entries:
+        lines.append("    aliases {")
+        for entry in alias_entries:
+            lines.append(f"        {entry}")
         lines.extend(["    };", ""])
 
     # Clocks
@@ -621,8 +673,10 @@ def render_dts(contract: dict[str, Any]) -> str:
         )
 
     # I2C1 + RTC
+    i2c_label_by_name: dict[str, str] = {}
     if idx["i2c_bus"] is not None:
         ib = idx["i2c_bus"]
+        i2c_label_by_name[ib["name"].upper()] = "i2c1"
         sda_pin = ib["signals"]["sda"]["mcu_pin"]
         scl_pin = ib["signals"]["scl"]["mcu_pin"]
         lines.extend(
@@ -826,6 +880,132 @@ def render_dts(contract: dict[str, Any]) -> str:
         )
         if primary_clk_label:
             lines.append(f"            clocks = <&{primary_clk_label}>;")
+        lines.extend(['            status = "okay";', "        };", ""])
+
+    # HDMI Display Outputs
+    for i, hb in enumerate(idx["hdmi_buses"]):
+        hlabel = _bus_dts_label("hdmi", hb["name"], i)
+        base_addr = 0x7EF00700 + i * 0x5000
+        hpins = _ordered_bus_pins(
+            hb["signals"],
+            (
+                "clk_p",
+                "clk_n",
+                "d0_p",
+                "d0_n",
+                "d1_p",
+                "d1_n",
+                "d2_p",
+                "d2_n",
+                "ddc_scl",
+                "ddc_sda",
+                "hpd",
+                "cec",
+            ),
+        )
+        lines.extend(
+            [
+                f"        {hlabel}: hdmi@{base_addr:x} {{",
+                '            compatible = "aifw,hdmi-tx";',
+                f"            reg = <0x{base_addr:x} 0x1000>;",
+            ]
+        )
+        if hb.get("peers"):
+            peer0 = hb["peers"][0]
+            lines.append(f'            aifw,part-ref = "{peer0["ref"]}";')
+            lines.append(f'            aifw,part-mpn = "{peer0["mpn"]}";')
+        if hpins:
+            lines.append(f"            aifw,pins = <{' '.join(hpins)}>;")
+        if hb.get("signal_coverage"):
+            lines.append(f'            aifw,signal-coverage = "{hb["signal_coverage"]}";')
+        lines.extend(['            status = "okay";', "        };", ""])
+
+    # MIPI-DSI Display Interfaces
+    for i, db in enumerate(idx["dsi_buses"]):
+        dlabel = _bus_dts_label("dsi", db["name"], i)
+        base_addr = 0x7D518000 + i * 0x1000
+        dpins = _ordered_bus_pins(
+            db["signals"],
+            (
+                "clk",
+                "clk_p",
+                "clk_n",
+                "d0",
+                "d0_p",
+                "d0_n",
+                "d1",
+                "d1_p",
+                "d1_n",
+                "d2",
+                "d2_p",
+                "d2_n",
+                "d3",
+                "d3_p",
+                "d3_n",
+                "te",
+                "rst_n",
+            ),
+        )
+        lines.extend(
+            [
+                f"        {dlabel}: dsi@{base_addr:x} {{",
+                '            compatible = "aifw,mipi-dsi";',
+                f"            reg = <0x{base_addr:x} 0x1000>;",
+            ]
+        )
+        if db.get("peers"):
+            peer0 = db["peers"][0]
+            lines.append(f'            aifw,part-ref = "{peer0["ref"]}";')
+            lines.append(f'            aifw,part-mpn = "{peer0["mpn"]}";')
+        if dpins:
+            lines.append(f"            aifw,pins = <{' '.join(dpins)}>;")
+        ctrl_i2c = db.get("control_i2c")
+        if ctrl_i2c and ctrl_i2c.upper() in i2c_label_by_name:
+            lines.append(f"            aifw,i2c-ctrl = <&{i2c_label_by_name[ctrl_i2c.upper()]}>;")
+        lines.extend(['            status = "okay";', "        };", ""])
+
+    # MIPI-CSI Camera Interfaces
+    for i, cb in enumerate(idx["csi_buses"]):
+        clabel = _bus_dts_label("csi", cb["name"], i)
+        base_addr = 0x7D51A000 + i * 0x1000
+        cpins = _ordered_bus_pins(
+            cb["signals"],
+            (
+                "clk",
+                "clk_p",
+                "clk_n",
+                "d0",
+                "d0_p",
+                "d0_n",
+                "d1",
+                "d1_p",
+                "d1_n",
+                "d2",
+                "d2_p",
+                "d2_n",
+                "d3",
+                "d3_p",
+                "d3_n",
+                "rst_n",
+                "pwdn",
+            ),
+        )
+        lines.extend(
+            [
+                f"        {clabel}: csi@{base_addr:x} {{",
+                '            compatible = "aifw,mipi-csi";',
+                f"            reg = <0x{base_addr:x} 0x1000>;",
+            ]
+        )
+        if cb.get("peers"):
+            peer0 = cb["peers"][0]
+            lines.append(f'            aifw,part-ref = "{peer0["ref"]}";')
+            lines.append(f'            aifw,part-mpn = "{peer0["mpn"]}";')
+        if cpins:
+            lines.append(f"            aifw,pins = <{' '.join(cpins)}>;")
+        ctrl_i2c = cb.get("control_i2c")
+        if ctrl_i2c and ctrl_i2c.upper() in i2c_label_by_name:
+            lines.append(f"            aifw,i2c-ctrl = <&{i2c_label_by_name[ctrl_i2c.upper()]}>;")
         lines.extend(['            status = "okay";', "        };", ""])
 
     lines.extend(["    };", "};", ""])

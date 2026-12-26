@@ -133,12 +133,18 @@ def test_extract_generalizes_to_stm32_and_linux_sbc() -> None:
     assert len(c_stm["buses"]["can"]) == 1
     assert len(c_stm["buses"]["rs485"]) == 1
     assert len(c_stm["buses"]["swd"]) == 1
+    assert c_stm["buses"]["hdmi"] == []
+    assert c_stm["buses"]["dsi"] == []
+    assert c_stm["buses"]["csi"] == []
     assert c_stm["static_checks"]["ok"] is True
 
     c_sbc = extract_contract(LINUX_SBC_DIR / "design.json")
     assert c_sbc["mcu"]["ref"] == "USOC"
     assert c_sbc["mcu"]["mpn"] == "T113M4020DC0"
     assert len(c_sbc["buses"]["rmii"]) == 1
+    assert c_sbc["buses"]["hdmi"] == []
+    assert c_sbc["buses"]["dsi"] == []
+    assert c_sbc["buses"]["csi"] == []
     rails = {r["net"]: r["nominal_mv"] for r in c_sbc["power_rails"]}
     assert "LX_3V3" not in rails
     assert rails["V33"] == 3300
@@ -211,3 +217,77 @@ def test_verify_contract_hash_catches_tampering() -> None:
     tampered["mcu"]["pins"][0]["pin_num"] = 999
     ok, _, _ = verify_contract_hash(tampered)
     assert ok is False
+
+
+def test_extract_rpi5_display_and_camera_buses(tmp_path: Path) -> None:
+    c = extract_contract(
+        RPI5_DIR / "design.json",
+        schematic_path=RPI5_DIR / "schematic.json",
+    )
+    buses = c["buses"]
+
+    # HDMI0 & HDMI1: honest 2-lane TMDS coverage + explicit missing_signals
+    assert [b["name"] for b in buses["hdmi"]] == ["HDMI0", "HDMI1"]
+    expected_missing = ["d1_p", "d1_n", "d2_p", "d2_n", "ddc_scl", "ddc_sda", "hpd"]
+
+    hdmi0 = buses["hdmi"][0]
+    assert len(hdmi0["signals"]) == 4
+    assert {s["mcu_pin_num"] for s in hdmi0["signals"].values()} == {243, 244, 245, 246}
+    assert [p["ref"] for p in hdmi0["peers"]] == ["J_HDMI0"]
+    assert hdmi0["signal_coverage"] == "partial_tmds_2lane"
+    assert hdmi0["missing_signals"] == expected_missing
+
+    hdmi1 = buses["hdmi"][1]
+    assert len(hdmi1["signals"]) == 4
+    assert {s["mcu_pin_num"] for s in hdmi1["signals"].values()} == {247, 248, 249, 250}
+    assert [p["ref"] for p in hdmi1["peers"]] == ["J_HDMI1"]
+    assert hdmi1["signal_coverage"] == "partial_tmds_2lane"
+    assert hdmi1["missing_signals"] == expected_missing
+
+    # MIPI-DSI & MIPI-CSI: 2 pins each + automatic I2C1 control bus resolution via shared connector peer
+    assert len(buses["dsi"]) == 1
+    dsi = buses["dsi"][0]
+    assert len(dsi["signals"]) == 2
+    assert {s["mcu_pin_num"] for s in dsi["signals"].values()} == {221, 253}
+    assert [p["ref"] for p in dsi["peers"]] == ["J_DSI1"]
+    assert dsi["control_i2c"] == "I2C1"
+
+    assert len(buses["csi"]) == 1
+    csi = buses["csi"][0]
+    assert len(csi["signals"]) == 2
+    assert {s["mcu_pin_num"] for s in csi["signals"].values()} == {251, 252}
+    assert [p["ref"] for p in csi["peers"]] == ["J_CSI0"]
+    assert csi["control_i2c"] == "I2C1"
+
+    # Full 4-lane TMDS + DDC/HPD synthetic check -> must classify as full_tmds_4lane with empty missing_signals
+    design = json.loads((RPI5_DIR / "design.json").read_text(encoding="utf-8"))
+    soc = next(p for p in design["board"]["parts"] if p["id"] == "U_SOC")
+    j_hdmi0 = next(p for p in design["board"]["parts"] if p["id"] == "J_HDMI0")
+    unused_soc_pins = [
+        s[0]
+        for s in soc["package"]["sites"]
+        if s[0] not in soc["bind"]
+    ]
+    extra_nets = [
+        "HDMI0_D1_P",
+        "HDMI0_D1_N",
+        "HDMI0_D2_P",
+        "HDMI0_D2_N",
+        "HDMI0_DDC_SCL",
+        "HDMI0_DDC_SDA",
+        "HDMI0_HPD",
+    ]
+    base_j_pin = max(int(s[0]) for s in j_hdmi0["package"]["sites"]) + 1
+    for offset, net_name in enumerate(extra_nets):
+        soc_pin = unused_soc_pins[offset]
+        j_pin = str(base_j_pin + offset)
+        j_hdmi0["package"]["sites"].append([j_pin, net_name, "passive", 0, 0])
+        soc["bind"][soc_pin] = net_name
+        j_hdmi0["bind"][j_pin] = net_name
+    d_file = tmp_path / "design_full_hdmi.json"
+    d_file.write_text(json.dumps(design), encoding="utf-8")
+
+    c_full = extract_contract(d_file)
+    full_hdmi0 = next(b for b in c_full["buses"]["hdmi"] if b["name"] == "HDMI0")
+    assert full_hdmi0["signal_coverage"] == "full_tmds_4lane"
+    assert full_hdmi0["missing_signals"] == []
